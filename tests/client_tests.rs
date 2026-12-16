@@ -154,3 +154,51 @@ async fn test_authenticate_wrong_password() -> anyhow::Result<()> {
     let client = get_test_client().await?;
     client_test_cases::test_authenticate_wrong_password(Box::new(client)).await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_update_existing_value() -> anyhow::Result<()> {
+    let client = get_test_client().await?;
+    client_test_cases::test_update_existing_value(Box::new(client)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_update_failure_skips_rename() -> anyhow::Result<()> {
+    let client = get_test_client().await?;
+    client_test_cases::test_update_failure_skips_rename(Box::new(client)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_delete_non_leaf() -> anyhow::Result<()> {
+    let client = get_test_client().await?;
+    client_test_cases::test_delete_non_leaf(Box::new(client)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_add_invalid_user_to_group() -> anyhow::Result<()> {
+    let client = get_test_client().await?;
+    client_test_cases::test_add_invalid_user_to_group(Box::new(client)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_remove_non_member_from_group() -> anyhow::Result<()> {
+    let client = get_test_client().await?;
+    client_test_cases::test_remove_non_member_from_group(Box::new(client)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_authenticate_wrong_password_keeps_bind() -> anyhow::Result<()> {
+    let client = get_test_client().await?;
+    client_test_cases::test_authenticate_wrong_password_keeps_bind(Box::new(client)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_update_rename_only() -> anyhow::Result<()> {
+    let client = get_test_client().await?;
+    client_test_cases::test_update_rename_only(Box::new(client)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_authenticate_dropped_connection() -> anyhow::Result<()> {
+    let client = get_test_client().await?;
+    client_test_cases::test_authenticate_dropped_connection(Box::new(client)).await
+}
