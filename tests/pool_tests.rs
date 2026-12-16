@@ -156,3 +156,43 @@ async fn test_authenticate_success() -> anyhow::Result<()> {
 async fn test_authenticate_wrong_password() -> anyhow::Result<()> {
     dispatch_parallel_test(client_test_cases::test_authenticate_wrong_password).await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_update_existing_value() -> anyhow::Result<()> {
+    dispatch_parallel_test(client_test_cases::test_update_existing_value).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_update_failure_skips_rename() -> anyhow::Result<()> {
+    dispatch_parallel_test(client_test_cases::test_update_failure_skips_rename).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_delete_non_leaf() -> anyhow::Result<()> {
+    dispatch_parallel_test(client_test_cases::test_delete_non_leaf).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_add_invalid_user_to_group() -> anyhow::Result<()> {
+    dispatch_parallel_test(client_test_cases::test_add_invalid_user_to_group).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_remove_non_member_from_group() -> anyhow::Result<()> {
+    dispatch_parallel_test(client_test_cases::test_remove_non_member_from_group).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_authenticate_wrong_password_keeps_bind() -> anyhow::Result<()> {
+    dispatch_parallel_test(client_test_cases::test_authenticate_wrong_password_keeps_bind).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_update_rename_only() -> anyhow::Result<()> {
+    dispatch_parallel_test(client_test_cases::test_update_rename_only).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_authenticate_dropped_connection() -> anyhow::Result<()> {
+    dispatch_parallel_test(client_test_cases::test_authenticate_dropped_connection).await
+}

@@ -57,8 +57,15 @@ use url::Url;
 use uuid::Uuid;
 
 use simple_ldap::{
-    AuthenticationResult, Error, GroupObjectClass, LdapClient, LdapConfig, SimpleDN, SortBy, filter::{ContainsFilter, EqFilter}, ldap3::{Mod, Scope},
+    AuthenticationResult, Error, GroupObjectClass, LdapClient, LdapConfig, SimpleDN, SortBy, filter::{ContainsFilter, EqFilter}, ldap3::{LdapError, Mod, Scope},
 };
+
+// LDAP result codes that the tests expect from the server.
+// See RFC 4511, appendix A.1.
+const NO_SUCH_ATTRIBUTE: u32 = 16;
+const ATTRIBUTE_OR_VALUE_EXISTS: u32 = 20;
+const INVALID_ATTRIBUTE_SYNTAX: u32 = 21;
+const NOT_ALLOWED_ON_NON_LEAF: u32 = 66;
 
 pub async fn test_create_record<Client: DerefMut<Target = LdapClient>>(
     mut client: Client,
@@ -291,6 +298,82 @@ pub async fn test_update_uid_record<Client: DerefMut<Target = LdapClient>>(
 
     assert_eq!(user.cn, new_cn);
     assert_eq!(user.sn, new_sn);
+
+    Ok(())
+}
+
+/// A modify that the server rejects must be reported as `Error::Update`.
+/// Regression test for issue #69.
+pub async fn test_update_existing_value<Client: DerefMut<Target = LdapClient>>(
+    mut client: Client,
+) -> anyhow::Result<()> {
+    let uid = random_uid();
+    let base = "ou=people,dc=example,dc=com";
+    create_test_user(&mut client, &uid, base).await?;
+
+    let data = || vec![Mod::Add("description", HashSet::from(["test"]))];
+    let first = client.update(&uid, base, data(), None).await;
+    // The value now exists, so adding it again fails with attributeOrValueExists.
+    let second = client.update(&uid, base, data(), None).await;
+
+    client.delete(&uid, base).await?;
+
+    first?;
+    expect_update_error(second, ATTRIBUTE_OR_VALUE_EXISTS)
+}
+
+/// `update` with no modifications and a new uid only renames the entry.
+/// Servers reject an empty modify request, so `update` must not send one.
+pub async fn test_update_rename_only<Client: DerefMut<Target = LdapClient>>(
+    mut client: Client,
+) -> anyhow::Result<()> {
+    let uid = random_uid();
+    let new_uid = random_uid();
+    let base = "ou=people,dc=example,dc=com";
+    create_test_user(&mut client, &uid, base).await?;
+
+    let result = client.update(&uid, base, Vec::new(), Some(&new_uid)).await;
+
+    let original_exists = user_exists(&mut client, &uid, base).await?;
+    let renamed_exists = user_exists(&mut client, &new_uid, base).await?;
+
+    // Only one of these entries exists, whatever the result.
+    for existing_uid in [&uid, &new_uid] {
+        let _ = client.delete(existing_uid, base).await;
+    }
+
+    result?;
+    assert!(!original_exists, "The original uid must be gone.");
+    assert!(renamed_exists, "The user must be renamed.");
+
+    Ok(())
+}
+
+/// When the modify part of `update` fails, the rename part must not run.
+/// Regression test for issue #69.
+pub async fn test_update_failure_skips_rename<Client: DerefMut<Target = LdapClient>>(
+    mut client: Client,
+) -> anyhow::Result<()> {
+    let uid = random_uid();
+    let new_uid = random_uid();
+    let base = "ou=people,dc=example,dc=com";
+    create_test_user(&mut client, &uid, base).await?;
+
+    // The user has no description, so deleting one fails with noSuchAttribute.
+    let data = vec![Mod::Delete("description", HashSet::from(["absent"]))];
+    let result = client.update(&uid, base, data, Some(&new_uid)).await;
+
+    let original_exists = user_exists(&mut client, &uid, base).await?;
+    let renamed_exists = user_exists(&mut client, &new_uid, base).await?;
+
+    // Only one of these entries exists, whatever the result.
+    for existing_uid in [&uid, &new_uid] {
+        let _ = client.delete(existing_uid, base).await;
+    }
+
+    expect_update_error(result, NO_SUCH_ATTRIBUTE)?;
+    assert!(original_exists, "The user must keep its original uid.");
+    assert!(!renamed_exists, "The user must not be renamed.");
 
     Ok(())
 }
@@ -602,6 +685,28 @@ pub async fn test_no_record_delete<Client: DerefMut<Target = LdapClient>>(
     }
 }
 
+/// A delete that the server rejects must be reported as `Error::Delete`.
+/// Regression test for issue #69.
+pub async fn test_delete_non_leaf<Client: DerefMut<Target = LdapClient>>(
+    mut client: Client,
+) -> anyhow::Result<()> {
+    let parent_uid = random_uid();
+    let child_uid = random_uid();
+    let base = "ou=people,dc=example,dc=com";
+    let parent_dn = format!("uid={parent_uid},{base}");
+
+    create_test_user(&mut client, &parent_uid, base).await?;
+    create_test_user(&mut client, &child_uid, &parent_dn).await?;
+
+    // The parent has a child, so the delete fails with notAllowedOnNonLeaf.
+    let result = client.delete(&parent_uid, base).await;
+
+    client.delete(&child_uid, &parent_dn).await?;
+    client.delete(&parent_uid, base).await?;
+
+    expect_delete_error(result, NOT_ALLOWED_ON_NON_LEAF)
+}
+
 pub async fn test_create_group<Client: DerefMut<Target = LdapClient>>(
     mut client: Client,
 ) -> anyhow::Result<()> {
@@ -735,6 +840,57 @@ pub async fn test_remove_users_from_group<Client: DerefMut<Target = LdapClient>>
     Ok(())
 }
 
+/// Adding a member that the server rejects must be reported as `Error::Update`.
+/// Regression test for issue #69.
+pub async fn test_add_invalid_user_to_group<Client: DerefMut<Target = LdapClient>>(
+    mut client: Client,
+) -> anyhow::Result<()> {
+    let group_name = append_random_id("invalid_member_group");
+    let group_ou = "dc=example,dc=com";
+    let group_dn = format!("cn={group_name},{group_ou}");
+
+    client
+        .create_group(&group_name, group_ou, "Some Description")
+        .await?;
+
+    // `member` holds DNs, so the server rejects this value with invalidAttributeSyntax.
+    let result = client
+        .add_users_to_group(vec!["not a dn"], &group_dn)
+        .await;
+
+    expect_update_error(result, INVALID_ATTRIBUTE_SYNTAX)
+}
+
+/// Removing a user that isn't a member must be reported as `Error::Update`.
+/// Regression test for issue #69.
+pub async fn test_remove_non_member_from_group<Client: DerefMut<Target = LdapClient>>(
+    mut client: Client,
+) -> anyhow::Result<()> {
+    let group_name = append_random_id("non_member_group");
+    let group_ou = "dc=example,dc=com";
+    let group_dn = format!("cn={group_name},{group_ou}");
+
+    client
+        .create_group(&group_name, group_ou, "Some Description")
+        .await?;
+    client
+        .add_users_to_group(
+            vec!["uid=f92f4cb2-e821-44a4-bb13-b8ebadf4ecc5,ou=people,dc=example,dc=com"],
+            &group_dn,
+        )
+        .await?;
+
+    // This user isn't a member, so the server answers with noSuchAttribute.
+    let result = client
+        .remove_users_from_group(
+            &group_dn,
+            vec!["uid=e219fbc0-6df5-4bc3-a6ee-986843bb157e,ou=people,dc=example,dc=com"],
+        )
+        .await;
+
+    expect_update_error(result, NO_SUCH_ATTRIBUTE)
+}
+
 pub async fn test_associated_groups<Client: DerefMut<Target = LdapClient>>(
     mut client: Client,
 ) -> anyhow::Result<()> {
@@ -816,6 +972,60 @@ pub async fn test_authenticate_wrong_password<Client: DerefMut<Target = LdapClie
     Ok(())
 }
 
+/// A failed bind leaves the connection anonymous (RFC 4513, section 4).
+/// After a wrong password, `authenticate` must restore the original user,
+/// so that writes that need its rights still work.
+pub async fn test_authenticate_wrong_password_keeps_bind<Client: DerefMut<Target = LdapClient>>(
+    mut client: Client,
+) -> anyhow::Result<()> {
+    let uid = random_uid();
+    let base = "ou=people,dc=example,dc=com";
+    create_test_user(&mut client, &uid, base).await?;
+
+    let filter = EqFilter::from("uid".to_string(), uid.clone());
+    let auth_result = client
+        .authenticate(base, Scope::OneLevel, &filter, "entryDN", "definitely-wrong")
+        .await?;
+    assert_eq!(auth_result, AuthenticationResult::WrongPassword);
+
+    // Anonymous users can't modify entries, so this fails with
+    // insufficientAccessRights unless the original user was restored.
+    let data = vec![Mod::Replace("description", HashSet::from(["after auth"]))];
+    client.update(&uid, base, data, None).await?;
+
+    client.delete(&uid, base).await?;
+
+    Ok(())
+}
+
+/// If the server drops the connection during the user bind, `authenticate`
+/// must return an error, not panic.
+pub async fn test_authenticate_dropped_connection<Client: DerefMut<Target = LdapClient>>(
+    mut client: Client,
+) -> anyhow::Result<()> {
+    let uid = random_uid();
+    let base = "ou=people,dc=example,dc=com";
+    create_test_user(&mut client, &uid, base).await?;
+
+    // OpenDJ closes the connection on requests over its maximum request size (5 MB by default).
+    let oversized_password = "x".repeat(6 * 1024 * 1024);
+    let filter = EqFilter::from("uid".to_string(), uid.clone());
+    let auth_result = client
+        .authenticate(base, Scope::OneLevel, &filter, "entryDN", &oversized_password)
+        .await;
+
+    // The connection of `client` is closed, so clean up with a new one.
+    let mut cleanup_client = LdapClient::new(ldap_config()?).await?;
+    cleanup_client.delete(&uid, base).await?;
+
+    assert!(
+        auth_result.is_err(),
+        "Expected an error for the closed connection, got: {auth_result:?}"
+    );
+
+    Ok(())
+}
+
 /***************
  *  Utilities  *
  ***************/
@@ -838,6 +1048,61 @@ fn random_uid() -> String {
         // No idea whether LDAP actually cares about the case?
         .encode_lower(&mut Uuid::encode_buffer())
         .to_owned()
+}
+
+/// Create a minimal user entry `uid={uid},{base}`.
+async fn create_test_user(client: &mut LdapClient, uid: &str, base: &str) -> anyhow::Result<()> {
+    let data = vec![
+        (
+            "objectClass",
+            HashSet::from(["organizationalPerson", "inetorgperson", "top", "person"]),
+        ),
+        ("uid", HashSet::from([uid])),
+        ("cn", HashSet::from(["Test"])),
+        ("sn", HashSet::from(["User"])),
+    ];
+
+    client.create(uid, base, data).await?;
+
+    Ok(())
+}
+
+/// Check whether a user with `uid` exists directly under `base`.
+async fn user_exists(client: &mut LdapClient, uid: &str, base: &str) -> anyhow::Result<bool> {
+    let filter = EqFilter::from("uid".to_string(), uid.to_string());
+    let user: Result<User, Error> = client
+        .search(base, Scope::OneLevel, &filter, vec!["cn", "sn", "uid"])
+        .await;
+
+    match user {
+        Ok(_) => Ok(true),
+        Err(Error::NotFound(_)) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Check that `result` is an `Error::Update` with the LDAP result code `expected_rc`.
+fn expect_update_error(result: Result<(), Error>, expected_rc: u32) -> anyhow::Result<()> {
+    match result {
+        Err(Error::Update(_, LdapError::LdapResult { result })) if result.rc == expected_rc => {
+            Ok(())
+        }
+        other => Err(anyhow!(
+            "Expected Error::Update with result code {expected_rc}, got: {other:?}"
+        )),
+    }
+}
+
+/// Check that `result` is an `Error::Delete` with the LDAP result code `expected_rc`.
+fn expect_delete_error(result: Result<(), Error>, expected_rc: u32) -> anyhow::Result<()> {
+    match result {
+        Err(Error::Delete(_, LdapError::LdapResult { result })) if result.rc == expected_rc => {
+            Ok(())
+        }
+        other => Err(anyhow!(
+            "Expected Error::Delete with result code {expected_rc}, got: {other:?}"
+        )),
+    }
 }
 
 /// Get ldap configuration for connecting to the test server.
