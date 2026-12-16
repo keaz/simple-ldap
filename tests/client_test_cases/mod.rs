@@ -57,7 +57,7 @@ use url::Url;
 use uuid::Uuid;
 
 use simple_ldap::{
-    AuthenticationResult, Error, GroupObjectClass, LdapClient, LdapConfig, SimpleDN, SortBy, filter::{ContainsFilter, EqFilter}, ldap3::{Mod, Scope},
+    AuthenticationResult, Error, GroupObjectClass, LdapClient, LdapConfig, SimpleDN, SortBy, filter::{ContainsFilter, EqFilter}, ldap3::{LdapConnAsync, Mod, Scope},
 };
 
 pub async fn test_create_record<Client: DerefMut<Target = LdapClient>>(
@@ -816,6 +816,47 @@ pub async fn test_authenticate_wrong_password<Client: DerefMut<Target = LdapClie
     Ok(())
 }
 
+/// An empty password must never authenticate a user.
+///
+/// A simple bind with a DN and an empty password is an unauthenticated bind
+/// (RFC 4513, section 5.1.2). Some servers answer it with success.
+/// By default OpenDJ rejects it, which would hide the bug, so this test first makes
+/// the server accept it like those servers do. If `authenticate` sends the bind,
+/// the result is `Success` and the test fails.
+pub async fn test_authenticate_empty_password<Client: DerefMut<Target = LdapClient>>(
+    mut client: Client,
+) -> anyhow::Result<()> {
+    allow_unauthenticated_binds().await?;
+
+    let uid = random_uid();
+    let password = format!("secret-{uid}");
+    let base = "ou=people,dc=example,dc=com";
+
+    let data = vec![
+        (
+            "objectClass",
+            HashSet::from(["organizationalPerson", "inetorgperson", "top", "person"]),
+        ),
+        ("uid", HashSet::from([uid.as_str()])),
+        ("cn", HashSet::from(["Auth"])),
+        ("sn", HashSet::from(["Tester"])),
+        ("userPassword", HashSet::from([password.as_str()])),
+    ];
+
+    client.create(uid.as_str(), base, data).await?;
+
+    let filter = EqFilter::from("uid".to_string(), uid.clone());
+    let auth_result = client
+        .authenticate(base, Scope::OneLevel, &filter, "entryDN", "")
+        .await;
+
+    client.delete(uid.as_str(), base).await?;
+
+    assert_eq!(auth_result?, AuthenticationResult::WrongPassword);
+
+    Ok(())
+}
+
 /***************
  *  Utilities  *
  ***************/
@@ -850,6 +891,35 @@ pub fn ldap_config() -> anyhow::Result<LdapConfig> {
     };
 
     Ok(config)
+}
+
+/// Make the test server accept a simple bind with a DN and an empty password,
+/// as an anonymous bind. Active Directory and some other servers behave this way.
+///
+/// This changes the global server configuration and does not restore it.
+/// Restoring would race with parallel tests that need the setting.
+/// Setting it again is harmless, so the tests stay idempotent.
+/// Only binds with a DN and an empty password behave differently.
+async fn allow_unauthenticated_binds() -> anyhow::Result<()> {
+    let config = ldap_config()?;
+    let (conn, mut ldap) = LdapConnAsync::from_url(&config.ldap_url).await?;
+    simple_ldap::ldap3::drive!(conn);
+
+    ldap.simple_bind(&config.bind_dn, &config.bind_password)
+        .await?
+        .success()?;
+    ldap.modify(
+        "cn=config",
+        vec![Mod::Replace(
+            "ds-cfg-bind-with-dn-requires-password",
+            HashSet::from(["false"]),
+        )],
+    )
+    .await?
+    .success()?;
+    ldap.unbind().await?;
+
+    Ok(())
 }
 
 /// Print out traces in tests.
