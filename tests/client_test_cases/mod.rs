@@ -735,6 +735,163 @@ pub async fn test_remove_users_from_group<Client: DerefMut<Target = LdapClient>>
     Ok(())
 }
 
+/// Adding users to a group must keep the members the group already has.
+pub async fn test_add_users_to_group_keeps_existing_members<
+    Client: DerefMut<Target = LdapClient>,
+>(
+    mut client: Client,
+) -> anyhow::Result<()> {
+    let group_dn = create_random_group(&mut client, "keep_members_group").await?;
+
+    client
+        .add_users_to_group(vec![MEMBER_A_DN], group_dn.as_str())
+        .await?;
+    client
+        .add_users_to_group(vec![MEMBER_B_DN], group_dn.as_str())
+        .await?;
+
+    let members = member_uids(&mut client, group_dn.as_str()).await?;
+    assert_eq!(
+        members,
+        HashSet::from([MEMBER_A_UID.to_owned(), MEMBER_B_UID.to_owned()])
+    );
+
+    Ok(())
+}
+
+/// Adding a user who is already a member is not an error.
+/// The other users in the same call are still added.
+pub async fn test_add_existing_member_to_group<Client: DerefMut<Target = LdapClient>>(
+    mut client: Client,
+) -> anyhow::Result<()> {
+    let group_dn = create_random_group(&mut client, "existing_member_group").await?;
+
+    client
+        .add_users_to_group(vec![MEMBER_A_DN], group_dn.as_str())
+        .await?;
+
+    // A is already a member, B is not.
+    client
+        .add_users_to_group(vec![MEMBER_A_DN, MEMBER_B_DN], group_dn.as_str())
+        .await?;
+
+    let members = member_uids(&mut client, group_dn.as_str()).await?;
+    assert_eq!(
+        members,
+        HashSet::from([MEMBER_A_UID.to_owned(), MEMBER_B_UID.to_owned()])
+    );
+
+    // Both are already members.
+    client
+        .add_users_to_group(vec![MEMBER_A_DN, MEMBER_B_DN], group_dn.as_str())
+        .await?;
+
+    let members = member_uids(&mut client, group_dn.as_str()).await?;
+    assert_eq!(
+        members,
+        HashSet::from([MEMBER_A_UID.to_owned(), MEMBER_B_UID.to_owned()])
+    );
+
+    Ok(())
+}
+
+/// Adding an empty list of users changes nothing.
+pub async fn test_add_no_users_to_group<Client: DerefMut<Target = LdapClient>>(
+    mut client: Client,
+) -> anyhow::Result<()> {
+    let group_dn = create_random_group(&mut client, "add_no_users_group").await?;
+
+    client
+        .add_users_to_group(vec![MEMBER_A_DN], group_dn.as_str())
+        .await?;
+    client
+        .add_users_to_group(Vec::new(), group_dn.as_str())
+        .await?;
+
+    let members = member_uids(&mut client, group_dn.as_str()).await?;
+    assert_eq!(members, HashSet::from([MEMBER_A_UID.to_owned()]));
+
+    Ok(())
+}
+
+/// A group without members has an empty member list.
+pub async fn test_get_members_empty_group<Client: DerefMut<Target = LdapClient>>(
+    mut client: Client,
+) -> anyhow::Result<()> {
+    let group_dn = create_random_group(&mut client, "empty_group").await?;
+
+    let members = member_uids(&mut client, group_dn.as_str()).await?;
+    assert!(members.is_empty(), "Expected no members, got {members:?}");
+
+    Ok(())
+}
+
+/// When the member search fails, `get_members` returns the error, not an empty list.
+pub async fn test_get_members_search_error<Client: DerefMut<Target = LdapClient>>(
+    mut client: Client,
+) -> anyhow::Result<()> {
+    let group_dn = create_random_group(&mut client, "search_error_group").await?;
+    client
+        .add_users_to_group(vec![MEMBER_A_DN], group_dn.as_str())
+        .await?;
+
+    // This base DN doesn't exist, so the server fails the member search with noSuchObject.
+    let missing_base = format!("ou={},dc=example,dc=com", append_random_id("missing"));
+    let result: Result<Vec<User>, Error> = client
+        .get_members(
+            group_dn.as_str(),
+            missing_base.as_str(),
+            Scope::Subtree,
+            &vec!["cn", "sn", "uid"],
+        )
+        .await;
+
+    match result {
+        Err(Error::Query(..)) => Ok(()),
+        Err(other) => Err(anyhow!("Expected a query error, got: {other:?}")),
+        Ok(members) => Err(anyhow!(
+            "Expected a query error, got {} members",
+            members.len()
+        )),
+    }
+}
+
+/// When a member doesn't deserialize into the requested type,
+/// `get_members` returns a mapping error and doesn't panic.
+pub async fn test_get_members_mapping_error<Client: DerefMut<Target = LdapClient>>(
+    mut client: Client,
+) -> anyhow::Result<()> {
+    /// The seed users have no `employeeNumber`, so they can't be deserialized into this.
+    #[derive(Debug, Deserialize)]
+    struct UserWithEmployeeNumber {
+        #[expect(dead_code, reason = "Only the deserialization is tested.")]
+        uid: String,
+        #[serde(rename = "employeeNumber")]
+        #[expect(dead_code, reason = "Only the deserialization is tested.")]
+        employee_number: String,
+    }
+
+    let group_dn = create_random_group(&mut client, "mapping_error_group").await?;
+    client
+        .add_users_to_group(vec![MEMBER_A_DN], group_dn.as_str())
+        .await?;
+
+    let result: Result<Vec<UserWithEmployeeNumber>, Error> = client
+        .get_members(
+            group_dn.as_str(),
+            "dc=example,dc=com",
+            Scope::Subtree,
+            &vec!["uid", "employeeNumber"],
+        )
+        .await;
+
+    match result {
+        Err(Error::Mapping(_)) => Ok(()),
+        Err(other) => Err(anyhow!("Expected a mapping error, got: {other:?}")),
+        Ok(members) => Err(anyhow!("Expected a mapping error, got: {members:?}")),
+    }
+}
+
 pub async fn test_associated_groups<Client: DerefMut<Target = LdapClient>>(
     mut client: Client,
 ) -> anyhow::Result<()> {
@@ -821,6 +978,38 @@ pub async fn test_authenticate_wrong_password<Client: DerefMut<Target = LdapClie
  ***************/
 
 // Some of these utilities are even public because of cargo's test module limitations.
+
+/// Seed users from `data/data.ldif`, used as group members.
+const MEMBER_A_UID: &str = "f92f4cb2-e821-44a4-bb13-b8ebadf4ecc5";
+const MEMBER_A_DN: &str = "uid=f92f4cb2-e821-44a4-bb13-b8ebadf4ecc5,ou=people,dc=example,dc=com";
+const MEMBER_B_UID: &str = "e219fbc0-6df5-4bc3-a6ee-986843bb157e";
+const MEMBER_B_DN: &str = "uid=e219fbc0-6df5-4bc3-a6ee-986843bb157e,ou=people,dc=example,dc=com";
+
+/// Create a group with a random name and no members. Returns the DN of the group.
+async fn create_random_group(client: &mut LdapClient, name: &str) -> anyhow::Result<String> {
+    let group_name = append_random_id(name);
+    let group_ou = "dc=example,dc=com";
+
+    client
+        .create_group(group_name.as_str(), group_ou, "Some Description")
+        .await?;
+
+    Ok(format!("cn={group_name},{group_ou}"))
+}
+
+/// The uids of the members of a group, read with `get_members`.
+async fn member_uids(client: &mut LdapClient, group_dn: &str) -> anyhow::Result<HashSet<String>> {
+    let members: Vec<User> = client
+        .get_members(
+            group_dn,
+            "dc=example,dc=com",
+            Scope::Subtree,
+            &vec!["cn", "sn", "uid"],
+        )
+        .await?;
+
+    Ok(members.into_iter().map(|user| user.uid).collect())
+}
 
 /// Can be used to generate random names for things to avoid clashes.
 fn append_random_id(beginning: &str) -> String {

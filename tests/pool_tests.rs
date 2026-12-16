@@ -143,6 +143,36 @@ async fn test_remove_users_from_group() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_add_users_to_group_keeps_existing_members() -> anyhow::Result<()> {
+    dispatch_parallel_test(client_test_cases::test_add_users_to_group_keeps_existing_members).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_add_existing_member_to_group() -> anyhow::Result<()> {
+    dispatch_parallel_test(client_test_cases::test_add_existing_member_to_group).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_add_no_users_to_group() -> anyhow::Result<()> {
+    dispatch_parallel_test(client_test_cases::test_add_no_users_to_group).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_get_members_empty_group() -> anyhow::Result<()> {
+    dispatch_parallel_test(client_test_cases::test_get_members_empty_group).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_get_members_search_error() -> anyhow::Result<()> {
+    dispatch_parallel_test(client_test_cases::test_get_members_search_error).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_get_members_mapping_error() -> anyhow::Result<()> {
+    dispatch_parallel_test(client_test_cases::test_get_members_mapping_error).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_associated_groups() -> anyhow::Result<()> {
     dispatch_parallel_test(client_test_cases::test_associated_groups).await
 }
