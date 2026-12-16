@@ -156,3 +156,8 @@ async fn test_authenticate_success() -> anyhow::Result<()> {
 async fn test_authenticate_wrong_password() -> anyhow::Result<()> {
     dispatch_parallel_test(client_test_cases::test_authenticate_wrong_password).await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_authenticate_empty_password() -> anyhow::Result<()> {
+    dispatch_parallel_test(client_test_cases::test_authenticate_empty_password).await
+}

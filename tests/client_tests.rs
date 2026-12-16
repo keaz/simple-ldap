@@ -154,3 +154,9 @@ async fn test_authenticate_wrong_password() -> anyhow::Result<()> {
     let client = get_test_client().await?;
     client_test_cases::test_authenticate_wrong_password(Box::new(client)).await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_authenticate_empty_password() -> anyhow::Result<()> {
+    let client = get_test_client().await?;
+    client_test_cases::test_authenticate_empty_password(Box::new(client)).await
+}

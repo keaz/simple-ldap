@@ -328,7 +328,20 @@ impl LdapClient {
     ///
     /// - `dn_attribute` - Single valued attribute on the LDAP user object that holds the user DN.
     ///     - Very like you want to use ["entryDN"](https://datatracker.ietf.org/doc/rfc5020/)
-    /// - `password` - The password of the user we are authenticating
+    /// - `password` - The password of the user we are authenticating. An empty password never succeeds,
+    ///   see "Empty password" below.
+    ///
+    ///
+    /// # Empty password
+    ///
+    /// An empty `password` is always rejected, and no bind is sent.
+    /// When the search finds the user the result is [`AuthenticationResult::WrongPassword`].
+    ///
+    /// A simple bind with a DN and an empty password is an unauthenticated bind
+    /// ([RFC 4513, section 5.1.2](https://datatracker.ietf.org/doc/html/rfc4513#section-5.1.2)).
+    /// Some servers answer it with success and treat the connection as anonymous.
+    /// Active Directory has historically done so. Sending it would let anyone log in
+    /// as any user without a password.
     ///
     ///
     /// # Example
@@ -413,6 +426,12 @@ impl LdapClient {
                     }
                     // Exactly one value found, as it should.
                     Some([dn_attribute_value]) => {
+                        // A DN with an empty password is an unauthenticated bind (RFC 4513, section 5.1.2).
+                        // Some servers answer it with success, so it must never be sent.
+                        if password.is_empty() {
+                            return Ok(AuthenticationResult::WrongPassword);
+                        }
+
                         // ⚠️ This is a tad unsound. If there are other clones using this ldap handle they too may
                         // temporarily switch to the user we're authenticating. Ongoing operations may also be cancelled?
                         // An alternative approach might be to open a new connection for this bind and thus not mess
