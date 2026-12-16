@@ -9,7 +9,13 @@ use std::{future::Future, num::NonZeroUsize};
 use anyhow::Context;
 use client_test_cases::ldap_config;
 use futures::try_join;
-use simple_ldap::pool::{Object, Pool, build_connection_pool};
+use simple_ldap::{
+    AuthenticationResult,
+    filter::EqFilter,
+    ldap3::Scope,
+    pool::{Object, Pool, build_connection_pool},
+};
+use uuid::Uuid;
 
 /// A convenience function for building a connection pool for tests.
 async fn build_pool() -> anyhow::Result<Pool> {
@@ -155,4 +161,46 @@ async fn test_authenticate_success() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_authenticate_wrong_password() -> anyhow::Result<()> {
     dispatch_parallel_test(client_test_cases::test_authenticate_wrong_password).await
+}
+
+/// A connection that the pool hands out again must still work.
+///
+/// With a pool of size 1, every `get` after the first one reuses (recycles) the same connection.
+/// Regression test: `Manager::recycle` used to unbind the connection, so every reused
+/// client was a closed connection and its first operation failed.
+///
+/// This test is pool specific, so it isn't in `client_test_cases`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_reused_connection_is_usable() -> anyhow::Result<()> {
+    let ldap_config = ldap_config()?;
+    let pool = build_connection_pool(ldap_config, NonZeroUsize::MIN).await?;
+
+    // A user that doesn't exist, so that the test doesn't need any data.
+    let filter = EqFilter::from("uid".to_string(), format!("no-such-user-{}", Uuid::new_v4()));
+
+    for round in 0..3 {
+        let mut client = pool.get().await?;
+
+        // Make sure that the pool reused the connection instead of creating a new one.
+        assert_eq!(
+            Object::metrics(&client).recycle_count,
+            round,
+            "pool.get() #{round} didn't reuse the connection"
+        );
+
+        let result = client
+            .authenticate(
+                "ou=people,dc=example,dc=com",
+                Scope::OneLevel,
+                &filter,
+                "entryDN",
+                "irrelevant",
+            )
+            .await
+            .with_context(|| format!("operation failed on pool.get() #{round}"))?;
+
+        assert_eq!(result, AuthenticationResult::UserNotFound);
+    }
+
+    Ok(())
 }
