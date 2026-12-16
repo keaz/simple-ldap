@@ -136,7 +136,7 @@
 //! * `pool` - Enable connection pooling
 //!
 
-use futures::{Stream, StreamExt};
+use futures::{Stream, TryStreamExt};
 use ldap3::{
     Ldap, LdapConnAsync, LdapConnSettings, LdapError, Mod, Scope, SearchEntry,
     adapters::{Adapter, EntriesOnly, PagedResults},
@@ -175,6 +175,8 @@ pub extern crate ldap3;
 
 
 const NO_SUCH_RECORD: u32 = 32;
+/// The `attributeOrValueExists` result code: the attribute already has the value being added.
+const ATTRIBUTE_OR_VALUE_EXISTS: u32 = 20;
 
 /// Possible choices for the `objectClass` attribute of group entries.
 ///
@@ -1109,11 +1111,23 @@ impl LdapClient {
     }
 
     ///
-    /// Add users to a group in the LDAP server. The group will be updated in the provided base DN.
+    /// Add users to a group in the LDAP server.
+    ///
+    /// The users are added to the `member` attribute of the group.
+    /// The members that the group already has stay in the group.
+    /// (Up to version 11.0.1 this method replaced all the members of the group with `users`.)
+    ///
+    /// Adding a user who is already a member is not an error. That user stays a member,
+    /// and the other users are still added. An empty `users` list changes nothing.
+    ///
+    /// All the users are first added in one modify operation. If the server rejects it because
+    /// a user is already a member (`attributeOrValueExists`), the users are added one at a time,
+    /// and the users who are already members are skipped. Then the change is not atomic:
+    /// if adding one user fails, the users added before it stay in the group.
     ///
     /// # Arguments
     ///
-    /// * `users` - The list of users to add to the group
+    /// * `users` - The DNs of the users to add to the group
     /// * `group_dn` - The dn of the group
     ///
     ///
@@ -1149,9 +1163,34 @@ impl LdapClient {
         users: Vec<&str>,
         group_dn: &str,
     ) -> Result<(), Error> {
-        let mut mods = Vec::new();
-        let users = users.iter().copied().collect::<HashSet<&str>>();
-        mods.push(Mod::Replace("member", users));
+        let users = users.into_iter().collect::<HashSet<&str>>();
+        if users.is_empty() {
+            return Ok(());
+        }
+
+        if self.add_group_members(group_dn, users.clone()).await? {
+            return Ok(());
+        }
+
+        // At least one of the users is already a member, so the server rejected the whole operation.
+        // Add the users one at a time. The users who are already members are skipped.
+        for user in users {
+            self.add_group_members(group_dn, HashSet::from([user]))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Add `users` to the `member` attribute of a group in one modify operation.
+    ///
+    /// Returns `Ok(false)`, and changes nothing, if the server rejects the operation
+    /// because one of the users is already a member (`attributeOrValueExists`).
+    async fn add_group_members(
+        &mut self,
+        group_dn: &str,
+        users: HashSet<&str>,
+    ) -> Result<bool, Error> {
+        let mods = vec![Mod::Add("member", users)];
         let res = self.ldap.modify(group_dn, mods).await;
         if let Err(err) = res {
             return Err(Error::Update(
@@ -1160,7 +1199,12 @@ impl LdapClient {
             ));
         }
 
-        let res = res.unwrap().success();
+        let res = res.unwrap();
+        if res.rc == ATTRIBUTE_OR_VALUE_EXISTS {
+            return Ok(false);
+        }
+
+        let res = res.success();
         if let Err(err) = res {
             match err {
                 LdapError::LdapResult { result } => {
@@ -1178,7 +1222,7 @@ impl LdapClient {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     ///
@@ -1306,35 +1350,16 @@ impl LdapClient {
             .map(|uid| EqFilter::from(uid[0].to_string(), uid[1].to_string()))
             .for_each(|eq| or_filter.add(Box::new(eq)));
 
-        let result = self
+        // A failed search, or a member that doesn't deserialize into `T`, fails the whole call.
+        // Returning only some of the members would look like a successful result.
+        let stream = self
             .streaming_search(base_dn, scope, &or_filter, attributes, None, Vec::new())
-            .await;
+            .await?;
 
-        let mut members = Vec::new();
-        match result {
-            Ok(result) => {
-                let mut stream = Box::pin(result);
-                while let Some(member) = stream.next().await {
-                    match member {
-                        Ok(member) => {
-                            let user: T = member.to_record().unwrap();
-                            members.push(user);
-                        }
-                        Err(err) => {
-                            // TODO: Exit with an error instead?
-                            error!("Error getting member error {:?}", err);
-                        }
-                    }
-                }
-                return Ok(members);
-            }
-            Err(err) => {
-                // TODO: Exit with an error instead?
-                error!("Error getting members {:?} error {:?}", group_dn, err);
-            }
-        }
-
-        Ok(members)
+        stream
+            .and_then(async |member| member.to_record())
+            .try_collect()
+            .await
     }
 
     ///
