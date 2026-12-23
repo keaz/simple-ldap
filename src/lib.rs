@@ -165,6 +165,9 @@ mod stream;
 pub use simple_dn::SimpleDN;
 // Used as an argument in the public API.
 pub use sort::adapter::SortBy;
+// The password type of `LdapClient::authenticate()`.
+// Re-exported so that callers get the same version of it.
+pub use non_empty_str::NonEmptyStr;
 
 use crate::stream::to_native_stream;
 
@@ -328,14 +331,13 @@ impl LdapClient {
     ///
     /// - `dn_attribute` - Single valued attribute on the LDAP user object that holds the user DN.
     ///     - Very like you want to use ["entryDN"](https://datatracker.ietf.org/doc/rfc5020/)
-    /// - `password` - The password of the user we are authenticating. An empty password never succeeds,
-    ///   see "Empty password" below.
+    /// - `password` - The password of the user we are authenticating. Can't be empty, see below.
     ///
     ///
     /// # Empty password
     ///
-    /// An empty `password` is always rejected, and no bind is sent.
-    /// When the search finds the user the result is [`AuthenticationResult::WrongPassword`].
+    /// The type of `password` rules out empty passwords. Check the user input with
+    /// [`NonEmptyStr::from_str()`], and treat `None` as a failed login.
     ///
     /// A simple bind with a DN and an empty password is an unauthenticated bind
     /// ([RFC 4513, section 5.1.2](https://datatracker.ietf.org/doc/html/rfc4513#section-5.1.2)).
@@ -343,13 +345,22 @@ impl LdapClient {
     /// Active Directory has historically done so. Sending it would let anyone log in
     /// as any user without a password.
     ///
+    /// A plain string isn't accepted:
+    ///
+    /// ```compile_fail,E0308
+    /// # use simple_ldap::{LdapClient, filter::EqFilter, ldap3::Scope};
+    /// # async fn login(client: &mut LdapClient, filter: &EqFilter) {
+    /// client.authenticate("dc=example,dc=com", Scope::Subtree, filter, "entryDN", "").await;
+    /// # }
+    /// ```
+    ///
     ///
     /// # Example
     ///
     /// ```no_run
     /// use simple_ldap::{
     ///     LdapClient, LdapConfig,
-    ///     AuthenticationResult,
+    ///     AuthenticationResult, NonEmptyStr,
     ///     ldap3::Scope,
     ///     filter::EqFilter
     /// };
@@ -367,12 +378,17 @@ impl LdapClient {
     ///     let mut client = LdapClient::new(ldap_config).await.unwrap();
     ///     let name_filter = EqFilter::from("cn".to_string(), "Sam".to_string());
     ///
+    ///     // Usually this comes from the user.
+    ///     let Some(password) = NonEmptyStr::from_str("password") else {
+    ///         todo!("Reject the login.")
+    ///     };
+    ///
     ///     let result = client.authenticate(
     ///         "ou=people,dc=example,dc=com",
     ///         Scope::Subtree,
     ///         &name_filter,
     ///         "entryDN",
-    ///         "password"
+    ///         password
     ///     ).await;
     ///
     ///     match result {
@@ -394,7 +410,7 @@ impl LdapClient {
         scope: Scope,
         filter: &F,
         dn_attribute: &str,
-        password: &str,
+        password: &NonEmptyStr,
     ) -> Result<AuthenticationResult, Error>
     where
         F: Filter
@@ -426,17 +442,11 @@ impl LdapClient {
                     }
                     // Exactly one value found, as it should.
                     Some([dn_attribute_value]) => {
-                        // A DN with an empty password is an unauthenticated bind (RFC 4513, section 5.1.2).
-                        // Some servers answer it with success, so it must never be sent.
-                        if password.is_empty() {
-                            return Ok(AuthenticationResult::WrongPassword);
-                        }
-
                         // ⚠️ This is a tad unsound. If there are other clones using this ldap handle they too may
                         // temporarily switch to the user we're authenticating. Ongoing operations may also be cancelled?
                         // An alternative approach might be to open a new connection for this bind and thus not mess
                         // with the existing one.
-                        match bind(&mut self.ldap, dn_attribute_value, password).await {
+                        match bind(&mut self.ldap, dn_attribute_value, password.as_str()).await {
                             // Authentication was successful. Still need to restore the original user.
                             Ok(()) => {
                                 bind(&mut self.ldap, &self.bind_dn, &self.bind_password).await
