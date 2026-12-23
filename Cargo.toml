@@ -6,7 +6,7 @@ readme = "README.md"
 repository = "https://github.com/keaz/simple-ldap"
 keywords = ["ldap", "ldap3", "async", "high-level"]
 name = "simple-ldap"
-version = "11.0.2"
+version = "12.0.0"
 edition = "2024"
 
 
@@ -21,6 +21,7 @@ derive_more = { version = "2.0.1", features = ["debug", "display", "try_from"] }
 futures = "0.3.31"
 itertools = "0.15.0"
 ldap3 = { version = "0.12.1", default-features = false }
+non-empty-str = { version = "0.13.0", default-features = false }
 serde = { version = "1.0.219", features = ["derive"] }
 serde-value = "0.7.0"
 serde_with = "3.12.0"

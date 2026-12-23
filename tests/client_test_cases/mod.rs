@@ -57,7 +57,7 @@ use url::Url;
 use uuid::Uuid;
 
 use simple_ldap::{
-    AuthenticationResult, Error, GroupObjectClass, LdapClient, LdapConfig, SimpleDN, SortBy, filter::{ContainsFilter, EqFilter}, ldap3::{LdapError, Mod, Scope},
+    AuthenticationResult, Error, GroupObjectClass, LdapClient, LdapConfig, NonEmptyStr, SimpleDN, SortBy, filter::{ContainsFilter, EqFilter}, ldap3::{LdapError, Mod, Scope},
 };
 
 // LDAP result codes that the tests expect from the server.
@@ -929,7 +929,7 @@ pub async fn test_authenticate_success<Client: DerefMut<Target = LdapClient>>(
 
     let filter = EqFilter::from("uid".to_string(), uid.clone());
     let auth_result = client
-        .authenticate(base, Scope::OneLevel, &filter, "entryDN", password.as_str())
+        .authenticate(base, Scope::OneLevel, &filter, "entryDN", non_empty(&password)?)
         .await;
 
     client.delete(uid.as_str(), base).await?;
@@ -961,7 +961,7 @@ pub async fn test_authenticate_wrong_password<Client: DerefMut<Target = LdapClie
 
     let filter = EqFilter::from("uid".to_string(), uid.clone());
     let auth_result = client
-        .authenticate(base, Scope::OneLevel, &filter, "entryDN", "definitely-wrong")
+        .authenticate(base, Scope::OneLevel, &filter, "entryDN", non_empty("definitely-wrong")?)
 
         .await;
 
@@ -984,7 +984,7 @@ pub async fn test_authenticate_wrong_password_keeps_bind<Client: DerefMut<Target
 
     let filter = EqFilter::from("uid".to_string(), uid.clone());
     let auth_result = client
-        .authenticate(base, Scope::OneLevel, &filter, "entryDN", "definitely-wrong")
+        .authenticate(base, Scope::OneLevel, &filter, "entryDN", non_empty("definitely-wrong")?)
         .await?;
     assert_eq!(auth_result, AuthenticationResult::WrongPassword);
 
@@ -1011,7 +1011,7 @@ pub async fn test_authenticate_dropped_connection<Client: DerefMut<Target = Ldap
     let oversized_password = "x".repeat(6 * 1024 * 1024);
     let filter = EqFilter::from("uid".to_string(), uid.clone());
     let auth_result = client
-        .authenticate(base, Scope::OneLevel, &filter, "entryDN", &oversized_password)
+        .authenticate(base, Scope::OneLevel, &filter, "entryDN", non_empty(&oversized_password)?)
         .await;
 
     // The connection of `client` is closed, so clean up with a new one.
@@ -1048,6 +1048,11 @@ fn random_uid() -> String {
         // No idea whether LDAP actually cares about the case?
         .encode_lower(&mut Uuid::encode_buffer())
         .to_owned()
+}
+
+/// Convert a password to the type that `authenticate` takes.
+fn non_empty(password: &str) -> anyhow::Result<&NonEmptyStr> {
+    NonEmptyStr::from_str(password).ok_or_else(|| anyhow!("The password is empty."))
 }
 
 /// Create a minimal user entry `uid={uid},{base}`.
