@@ -446,17 +446,22 @@ impl LdapClient {
                         // temporarily switch to the user we're authenticating. Ongoing operations may also be cancelled?
                         // An alternative approach might be to open a new connection for this bind and thus not mess
                         // with the existing one.
-                        match bind(&mut self.ldap, dn_attribute_value, password.as_str()).await {
-                            // Authentication was successful. Still need to restore the original user.
-                            Ok(()) => {
-                                bind(&mut self.ldap, &self.bind_dn, &self.bind_password).await
-                                    // Opting to panic here as the connection would be otherwise left with
-                                    // an unexpected user. Some kind of poisoning would be a more complicated option.
-                                    .expect("Failed to restore the connection to it's original user.");
-                                Ok(AuthenticationResult::Success)
-                            },
-                            Err(Error::AuthenticationFailed(_)) => Ok(AuthenticationResult::WrongPassword),
-                            Err(e) => Err(e)
+                        let user_bind = bind(&mut self.ldap, dn_attribute_value, password.as_str()).await;
+
+                        // Restore the original user, whether the bind succeeded or not:
+                        // a failed bind leaves the connection anonymous (RFC 4513, section 4).
+                        let restore = bind(&mut self.ldap, &self.bind_dn, &self.bind_password).await;
+
+                        match (user_bind, restore) {
+                            (Ok(()), Ok(())) => Ok(AuthenticationResult::Success),
+                            // Opting to panic here as the connection would be otherwise left with
+                            // an unexpected user. Some kind of poisoning would be a more complicated option.
+                            (Ok(()), Err(e)) => panic!("Failed to restore the connection to it's original user: {e:?}"),
+                            // The user bind failed, so the connection isn't left with the user's rights.
+                            // E.g. the connection was closed. Report the error instead of panicking.
+                            (Err(_), Err(e)) => Err(e),
+                            (Err(Error::AuthenticationFailed(_)), Ok(())) => Ok(AuthenticationResult::WrongPassword),
+                            (Err(e), Ok(())) => Err(e),
                         }
                     }
                 }
@@ -894,7 +899,7 @@ impl LdapClient {
     ///
     /// * `uid` - The uid of the record
     /// * `base` - The base DN to update the record
-    /// * `data` - The attributes of the record
+    /// * `data` - The attributes of the record. Can be empty when only renaming the record.
     /// * `new_uid` - The new uid of the record. If the new uid is provided, the uid of the record will be updated.
     ///
     ///
@@ -947,30 +952,24 @@ impl LdapClient {
     ) -> Result<(), Error> {
         let dn = format!("uid={uid},{base}");
 
-        let res = self.ldap.modify(dn.as_str(), data).await;
-        if let Err(err) = res {
-            return Err(Error::Update(
-                format!("Error updating record: {err:?}"),
-                err,
-            ));
-        }
+        // Servers reject a modify request without modifications,
+        // so skip it when only renaming.
+        if !data.is_empty() {
+            let res = self.ldap.modify(dn.as_str(), data).await;
+            if let Err(err) = res {
+                return Err(Error::Update(
+                    format!("Error updating record: {err:?}"),
+                    err,
+                ));
+            }
 
-        let res = res.unwrap().success();
-        if let Err(err) = res {
-            match err {
-                LdapError::LdapResult { result } => {
-                    if result.rc == NO_SUCH_RECORD {
-                        return Err(Error::NotFound(format!(
-                            "No records found for the uid: {uid:?}"
-                        )));
-                    }
-                }
-                _ => {
-                    return Err(Error::Update(
-                        format!("Error updating record: {err:?}"),
-                        err,
-                    ));
-                }
+            let res = res.unwrap().success();
+            if let Err(err) = res {
+                return Err(operation_error(
+                    err,
+                    || format!("No records found for the uid: {uid:?}"),
+                    |err| Error::Update(format!("Error updating record: {err:?}"), err),
+                ));
             }
         }
 
@@ -1055,21 +1054,11 @@ impl LdapClient {
         }
         let delete = delete.unwrap().success();
         if let Err(err) = delete {
-            match err {
-                LdapError::LdapResult { result } => {
-                    if result.rc == NO_SUCH_RECORD {
-                        return Err(Error::NotFound(format!(
-                            "No records found for the uid: {uid:?}"
-                        )));
-                    }
-                }
-                _ => {
-                    return Err(Error::Delete(
-                        format!("Error deleting record: {err:?}"),
-                        err,
-                    ));
-                }
-            }
+            return Err(operation_error(
+                err,
+                || format!("No records found for the uid: {uid:?}"),
+                |err| Error::Delete(format!("Error deleting record: {err:?}"), err),
+            ));
         }
         debug!("Successfully deleted record result: {:?}", uid);
         Ok(())
@@ -1191,21 +1180,11 @@ impl LdapClient {
 
         let res = res.unwrap().success();
         if let Err(err) = res {
-            match err {
-                LdapError::LdapResult { result } => {
-                    if result.rc == NO_SUCH_RECORD {
-                        return Err(Error::NotFound(format!(
-                            "No records found for the uid: {group_dn:?}"
-                        )));
-                    }
-                }
-                _ => {
-                    return Err(Error::Update(
-                        format!("Error updating record: {err:?}"),
-                        err,
-                    ));
-                }
-            }
+            return Err(operation_error(
+                err,
+                || format!("No records found for the uid: {group_dn:?}"),
+                |err| Error::Update(format!("Error updating record: {err:?}"), err),
+            ));
         }
         Ok(())
     }
@@ -1422,21 +1401,16 @@ impl LdapClient {
 
         let res = res.unwrap().success();
         if let Err(err) = res {
-            match err {
-                LdapError::LdapResult { result } => {
-                    if result.rc == NO_SUCH_RECORD {
-                        return Err(Error::NotFound(format!(
-                            "No records found for the uid: {group_dn:?}"
-                        )));
-                    }
-                }
-                _ => {
-                    return Err(Error::Update(
+            return Err(operation_error(
+                err,
+                || format!("No records found for the uid: {group_dn:?}"),
+                |err| {
+                    Error::Update(
                         format!("Error removing users from group:{group_dn:?}: {err:?}"),
                         err,
-                    ));
-                }
-            }
+                    )
+                },
+            ));
         }
         Ok(())
     }
@@ -1615,6 +1589,23 @@ async fn bind(inner_handle: &mut Ldap , bind_dn: &str, bind_password: &str) -> R
         .map_err(|ldap_err| Error::AuthenticationFailed(format!("Bind failed: {ldap_err}")))?;
 
     Ok(())
+}
+
+/// Convert the error of a failed write operation into this crate's [`Error`].
+///
+/// A `noSuchObject` (32) result becomes [`Error::NotFound`] with the message from `not_found`.
+/// Every other error, whatever its result code, goes to `other`, so no failure is lost.
+fn operation_error(
+    err: LdapError,
+    not_found: impl FnOnce() -> String,
+    other: impl FnOnce(LdapError) -> Error,
+) -> Error {
+    match err {
+        LdapError::LdapResult { result } if result.rc == NO_SUCH_RECORD => {
+            Error::NotFound(not_found())
+        }
+        err => other(err),
+    }
 }
 
 /// Empty vec becomes None, otherwise it gets wrapped in Some.
@@ -2122,6 +2113,66 @@ mod tests {
         assert_eq!(string_uuid, correct_string_representation);
 
         Ok(())
+    }
+
+    /// The error that `LdapResult::success()` returns for the result code `rc`.
+    fn failed_result(rc: u32) -> LdapError {
+        ldap3::LdapResult {
+            rc,
+            matched: String::new(),
+            text: String::new(),
+            refs: Vec::new(),
+            ctrls: Vec::new(),
+        }
+        .success()
+        .expect_err("A non-zero result code is a failure.")
+    }
+
+    fn update_error(err: LdapError) -> Error {
+        Error::Update(String::from("update failed"), err)
+    }
+
+    #[test]
+    fn operation_error_maps_no_such_object_to_not_found() {
+        let error = operation_error(
+            failed_result(NO_SUCH_RECORD),
+            || String::from("not found"),
+            update_error,
+        );
+
+        assert!(
+            matches!(&error, Error::NotFound(message) if message == "not found"),
+            "Expected Error::NotFound, got: {error:?}"
+        );
+    }
+
+    /// Regression test for issue #69: no result code other than 32 may be lost.
+    #[test]
+    fn operation_error_keeps_other_result_codes() {
+        // noSuchAttribute, constraintViolation, attributeOrValueExists,
+        // insufficientAccessRights, objectClassViolation, notAllowedOnNonLeaf.
+        for rc in [16, 19, 20, 50, 65, 66] {
+            let error = operation_error(failed_result(rc), || String::from("not found"), update_error);
+
+            assert!(
+                matches!(&error, Error::Update(_, LdapError::LdapResult { result }) if result.rc == rc),
+                "Expected Error::Update with result code {rc}, got: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn operation_error_keeps_other_errors() {
+        let error = operation_error(
+            LdapError::EndOfStream,
+            || String::from("not found"),
+            update_error,
+        );
+
+        assert!(
+            matches!(&error, Error::Update(_, LdapError::EndOfStream)),
+            "Expected Error::Update, got: {error:?}"
+        );
     }
 }
 
