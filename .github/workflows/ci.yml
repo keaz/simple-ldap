@@ -3,7 +3,7 @@ name: CI for Rust LDAP Client
 on:
   push:
     branches:
-      - '*'
+      - '**'
 
 jobs:
   build:
